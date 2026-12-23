@@ -67,6 +67,10 @@ set_property(SOURCE logged_topics.cpp util_parse.cpp APPEND PROPERTY
 	COMPILE_OPTIONS "$<$<CONFIG:MinSizeRel>:-Os>"
 )
 
+if(CONFIG_LOGGER_LZ4)
+	target_link_libraries(modules__logger PRIVATE lz4)
+endif()
+
 px4_add_unit_gtest(SRC ULogMessagesTest.cpp)
 
 if(BUILD_TESTING)

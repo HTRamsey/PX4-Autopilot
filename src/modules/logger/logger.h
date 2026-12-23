@@ -180,7 +180,7 @@ private:
 	struct LogFileName {
 		char log_dir[12];           ///< e.g. "2018-01-01" or "sess001"
 		int sess_dir_index{1};      ///< search starting index for 'sess<i>' directory name
-		char log_file_name[31];     ///< e.g. "log001.ulg" or "12_09_00_replayed.ulg"
+		char log_file_name[31];     ///< e.g. "log001.ulg" or "12_09_00_replayed.ulg.lz4"
 		bool has_log_dir{false};
 	};
 

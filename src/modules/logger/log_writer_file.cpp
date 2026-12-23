@@ -47,6 +47,10 @@
 # include <px4_platform_common/crypto.h>
 #endif // PX4_CRYPTO
 
+#if defined(CONFIG_LOGGER_LZ4)
+# include <lib/lz4/lz4.h>
+#endif // CONFIG_LOGGER_LZ4
+
 #if defined(__PX4_NUTTX)
 # include <malloc.h>
 # include <systemlib/hardfault_log.h>
@@ -68,7 +72,7 @@ LogWriterFile::LogWriterFile(size_t buffer_size)
 	{
 		buffer_size,
 		_min_write_chunk + 300,
-		perf_alloc(PC_ELAPSED, "logger_sd_write"), perf_alloc(PC_ELAPSED, "logger_sd_fsync")},
+		perf_alloc(PC_ELAPSED, "logger_sd_write"), perf_alloc(PC_ELAPSED, "logger_sd_fsync"), true},
 
 	{
 		300, // buffer size for the mission log (can be kept fairly small)
@@ -374,10 +378,19 @@ void LogWriterFile::run()
 				poll_count = 0;
 			}
 
-			constexpr size_t min_available[(int)LogType::Count] = {
+			size_t min_available[(int)LogType::Count] = {
 				_min_write_chunk,
 				1 // For the mission log, write as soon as there is data available
 			};
+
+#if defined(CONFIG_LOGGER_LZ4)
+
+			// Wait for a full block, unless the buffer is too small to keep logging in the meantime
+			if (_buffers[(int)LogType::Full].buffer_size() >= 3 * LogFileBuffer::LZ4_BLOCK_SIZE) {
+				min_available[(int)LogType::Full] = LogFileBuffer::LZ4_BLOCK_SIZE;
+			}
+
+#endif // CONFIG_LOGGER_LZ4
 
 			/* Check all buffers for available data. Mission log is first to avoid drops */
 			int i = (int)LogType::Count - 1;
@@ -585,11 +598,15 @@ const char *log_type_str(LogType type)
 }
 
 LogWriterFile::LogFileBuffer::LogFileBuffer(size_t log_buffer_desired_size, size_t log_buffer_min_size,
-		perf_counter_t perf_write, perf_counter_t perf_fsync) :
+		perf_counter_t perf_write, perf_counter_t perf_fsync, bool compress) :
 	_buffer_size(log_buffer_desired_size),
 	_buffer_size_min(log_buffer_min_size),
 	_perf_write(perf_write),
 	_perf_fsync(perf_fsync)
+#if defined(CONFIG_LOGGER_LZ4)
+	, _compress(compress),
+	_perf_compress(compress ? perf_alloc(PC_ELAPSED, "logger_compress") : nullptr)
+#endif // CONFIG_LOGGER_LZ4
 {
 }
 
@@ -603,6 +620,12 @@ LogWriterFile::LogFileBuffer::~LogFileBuffer()
 
 	perf_free(_perf_write);
 	perf_free(_perf_fsync);
+
+#if defined(CONFIG_LOGGER_LZ4)
+	free(_lz4_state);
+	free(_output);
+	perf_free(_perf_compress);
+#endif // CONFIG_LOGGER_LZ4
 }
 
 void LogWriterFile::LogFileBuffer::write_no_check(void *ptr, size_t size)
@@ -656,6 +679,18 @@ bool LogWriterFile::LogFileBuffer::start_log(const char *filename)
 		return false;
 	}
 
+#if defined(CONFIG_LOGGER_LZ4)
+
+	// Before the log buffer, which may take all of the remaining memory
+	if (_compress && !allocate_lz4()) {
+		PX4_ERR("Can't allocate LZ4 buffers");
+		::close(_fd);
+		_fd = -1;
+		return false;
+	}
+
+#endif // CONFIG_LOGGER_LZ4
+
 	if (_buffer == nullptr) {
 		_buffer_size = math::max(_buffer_size, _buffer_size_min);
 
@@ -703,11 +738,22 @@ void LogWriterFile::LogFileBuffer::fsync() const
 	perf_end(_perf_fsync);
 }
 
-ssize_t LogWriterFile::LogFileBuffer::write_to_file(const void *buffer, size_t size, bool call_fsync) const
+ssize_t LogWriterFile::LogFileBuffer::write_to_file(const void *buffer, size_t size, bool call_fsync)
 {
-	perf_begin(_perf_write);
-	ssize_t ret = ::write(_fd, buffer, size);
-	perf_end(_perf_write);
+	ssize_t ret;
+
+#if defined(CONFIG_LOGGER_LZ4)
+
+	if (_compress) {
+		ret = write_compressed(static_cast<const uint8_t *>(buffer), size);
+
+	} else
+#endif // CONFIG_LOGGER_LZ4
+	{
+		perf_begin(_perf_write);
+		ret = ::write(_fd, buffer, size);
+		perf_end(_perf_write);
+	}
 
 	if (call_fsync) {
 		fsync();
@@ -716,9 +762,119 @@ ssize_t LogWriterFile::LogFileBuffer::write_to_file(const void *buffer, size_t s
 	return ret;
 }
 
+#if defined(CONFIG_LOGGER_LZ4)
+static void put_le32(uint8_t *out, uint32_t value)
+{
+	for (int i = 0; i < 4; ++i) {
+		out[i] = value >> (8 * i);
+	}
+}
+
+bool LogWriterFile::LogFileBuffer::allocate_lz4()
+{
+	if (_lz4_state == nullptr) {
+		_lz4_state = malloc(sizeof(LZ4_stream_t));
+	}
+
+	if (_output == nullptr) {
+		_output = (uint8_t *)px4_cache_aligned_alloc(SECTOR_SIZE + LZ4_BLOCK_HEADER_SIZE + LZ4_BLOCK_SIZE);
+	}
+
+	if (_lz4_state == nullptr || _output == nullptr) {
+		return false;
+	}
+
+	// Start with the frame header: version 1, independent blocks of up to 64 kB, no checksums or content size.
+	// The last byte is a checksum of the two before it.
+	// https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md
+	static constexpr uint8_t FRAME_HEADER[] {0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82};
+	_file_size.store(0);
+	memcpy(start_output(0), FRAME_HEADER, sizeof(FRAME_HEADER));
+	_output_size = sizeof(FRAME_HEADER);
+	return true;
+}
+
+uint8_t *LogWriterFile::LogFileBuffer::start_output(size_t input_size)
+{
+	// Align the data in memory like in the file, so that the file system can write whole sectors directly with DMA
+	_output_offset = _file_size.load() % SECTOR_SIZE;
+	_output_written = 0;
+	_output_input_size = input_size;
+	return _output + _output_offset;
+}
+
+bool LogWriterFile::LogFileBuffer::write_output()
+{
+	while (_output_written < _output_size) {
+		perf_begin(_perf_write);
+		const ssize_t ret = ::write(_fd, _output + _output_offset + _output_written, _output_size - _output_written);
+		perf_end(_perf_write);
+
+		if (ret <= 0) {
+			return false;
+		}
+
+		_output_written += ret;
+		_file_size.fetch_add(ret);
+	}
+
+	return true;
+}
+
+ssize_t LogWriterFile::LogFileBuffer::write_compressed(const uint8_t *buffer, size_t size)
+{
+	size_t consumed = 0;
+
+	while (true) {
+		// Also finishes the frame header, or a block that could not be written completely in the previous call
+		if (!write_output()) {
+			return consumed > 0 ? (ssize_t)consumed : -1;
+		}
+
+		consumed += _output_input_size;
+		_output_input_size = 0;
+
+		if (consumed >= size) {
+			return consumed;
+		}
+
+		const size_t block_size = math::min(size - consumed, LZ4_BLOCK_SIZE);
+		uint8_t *block_header = start_output(block_size);
+		uint8_t *block = block_header + LZ4_BLOCK_HEADER_SIZE;
+
+		perf_begin(_perf_compress);
+		// Returns 0 if the result would not be smaller than the input
+		const int compressed_size = LZ4_compress_fast_extState(_lz4_state, (const char *)buffer + consumed, (char *)block,
+					    block_size, block_size - 1, 1);
+		perf_end(_perf_compress);
+
+		if (compressed_size > 0) {
+			put_le32(block_header, compressed_size);
+			_output_size = LZ4_BLOCK_HEADER_SIZE + compressed_size;
+
+		} else {
+			static constexpr uint32_t UNCOMPRESSED_FLAG = 1u << 31;
+			put_le32(block_header, block_size | UNCOMPRESSED_FLAG);
+			memcpy(block, buffer + consumed, block_size);
+			_output_size = LZ4_BLOCK_HEADER_SIZE + block_size;
+		}
+	}
+}
+#endif // CONFIG_LOGGER_LZ4
+
 void LogWriterFile::LogFileBuffer::close_file()
 {
 	if (_fd >= 0) {
+#if defined(CONFIG_LOGGER_LZ4)
+
+		if (_compress && !_had_write_error.load() && write_output()) {
+			put_le32(start_output(0), 0); // end of the frame
+			_output_size = LZ4_BLOCK_HEADER_SIZE;
+			write_output();
+		}
+
+#endif // CONFIG_LOGGER_LZ4
+
 		int res = close(_fd);
 
 		if (res) {

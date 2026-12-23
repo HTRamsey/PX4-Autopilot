@@ -111,6 +111,11 @@ public:
 		return _buffers[(int)type].total_written();
 	}
 
+#if defined(CONFIG_LOGGER_LZ4)
+	/** Size on the storage. get_total_written() is the size before compression. */
+	size_t get_file_size(LogType type) const { return _buffers[(int)type].file_size(); }
+#endif // CONFIG_LOGGER_LZ4
+
 	size_t get_buffer_size(LogType type) const
 	{
 		return _buffers[(int)type].buffer_size();
@@ -173,7 +178,7 @@ private:
 	{
 	public:
 		LogFileBuffer(size_t log_buffer_desired_size, size_t log_buffer_min_size,
-			      perf_counter_t perf_write, perf_counter_t perf_fsync);
+			      perf_counter_t perf_write, perf_counter_t perf_fsync, bool compress = false);
 
 		~LogFileBuffer();
 
@@ -194,7 +199,12 @@ private:
 
 		int fd() const { return _fd; }
 
-		inline ssize_t write_to_file(const void *buffer, size_t size, bool call_fsync) const;
+		/**
+		 * Write to the file, compressed if enabled
+		 * @return number of bytes consumed from buffer, <0 on error. After an error or if less than size was
+		 * consumed, the next call must start with the first byte that was not consumed.
+		 */
+		ssize_t write_to_file(const void *buffer, size_t size, bool call_fsync);
 
 		inline void fsync() const;
 
@@ -208,6 +218,13 @@ private:
 		size_t buffer_size() const { return _buffer_size; }
 		size_t count() const { return _count; }
 
+#if defined(CONFIG_LOGGER_LZ4)
+		// Uncompressed size of a block. Larger blocks compress better, but more data is lost on a crash.
+		static constexpr size_t LZ4_BLOCK_SIZE = 8192;
+
+		size_t file_size() const { return _file_size.load(); }
+#endif // CONFIG_LOGGER_LZ4
+
 		px4::atomic_bool _should_run{false}; // read without the lock in is_started()
 		px4::atomic_bool _had_write_error{false};
 	private:
@@ -220,6 +237,26 @@ private:
 		px4::atomic<size_t> _total_written{0};
 		perf_counter_t _perf_write;
 		perf_counter_t _perf_fsync;
+
+#if defined(CONFIG_LOGGER_LZ4)
+		ssize_t write_compressed(const uint8_t *buffer, size_t size);
+		uint8_t *start_output(size_t input_size);
+		bool write_output();
+		bool allocate_lz4();
+
+		static constexpr size_t LZ4_BLOCK_HEADER_SIZE = 4;
+		static constexpr size_t SECTOR_SIZE = 512;
+
+		const bool _compress;
+		void *_lz4_state = nullptr;
+		uint8_t *_output = nullptr; ///< frame header or one block, including its header
+		size_t _output_offset = 0; ///< start of the data in _output
+		size_t _output_size = 0;
+		size_t _output_written = 0;
+		size_t _output_input_size = 0; ///< number of input bytes in _output
+		px4::atomic<size_t> _file_size{0};
+		perf_counter_t _perf_compress;
+#endif // CONFIG_LOGGER_LZ4
 	};
 
 	LogFileBuffer _buffers[(int)LogType::Count];

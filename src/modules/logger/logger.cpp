@@ -256,6 +256,16 @@ void Logger::print_statistics(LogType type)
 		PX4_INFO("Wrote %4.2f MiB (avg %5.2f KiB/s)", (double)mebibytes, (double)(kibibytes / seconds));
 	}
 
+#if defined(CONFIG_LOGGER_LZ4)
+	const size_t file_size = _writer.get_file_size(type);
+
+	if (file_size > 0) {
+		PX4_INFO("Compressed to %.2f KiB (%.1f%%)", (double)(file_size / 1024.f),
+			 (double)(100.f * file_size / math::max(_writer.get_total_written_file(type), (size_t)1)));
+	}
+
+#endif // CONFIG_LOGGER_LZ4
+
 	PX4_INFO("Since last status: dropouts: %zu (max len: %.3f s), max used buffer: %zu / %zu B",
 		 stats.write_dropouts, (double)stats.max_dropout_duration, stats.high_water, _writer.get_buffer_size_file(type));
 	stats.high_water = 0;
@@ -1416,6 +1426,16 @@ int Logger::get_log_file_name(LogType type, char *file_name, size_t file_name_si
 
 #endif // PX4_CRYPTO
 
+	const char *compression_suffix = "";
+
+#if defined(CONFIG_LOGGER_LZ4)
+
+	if (type == LogType::Full) {
+		compression_suffix = ".lz4";
+	}
+
+#endif // CONFIG_LOGGER_LZ4
+
 	char *log_file_name = _file_name[(int)type].log_file_name;
 
 	if (time_ok) {
@@ -1427,8 +1447,8 @@ int Logger::get_log_file_name(LogType type, char *file_name, size_t file_name_si
 
 		char log_file_name_time[16] = "";
 		strftime(log_file_name_time, sizeof(log_file_name_time), "%H_%M_%S", &tt);
-		snprintf(log_file_name, sizeof(LogFileName::log_file_name), "%s%s.ulg%s", log_file_name_time, replay_suffix,
-			 crypto_suffix);
+		snprintf(log_file_name, sizeof(LogFileName::log_file_name), "%s%s.ulg%s%s", log_file_name_time, replay_suffix,
+			 crypto_suffix, compression_suffix);
 		snprintf(file_name + n, file_name_size - n, "/%s", log_file_name);
 
 		if (notify) {
@@ -1482,8 +1502,8 @@ int Logger::get_log_file_name(LogType type, char *file_name, size_t file_name_si
 		}
 
 		/* format log file path: e.g. /fs/microsd/log/sess001/log001.ulg */
-		snprintf(log_file_name, sizeof(LogFileName::log_file_name), "log%03" PRIu16 "%s.ulg%s", file_number, replay_suffix,
-			 crypto_suffix);
+		snprintf(log_file_name, sizeof(LogFileName::log_file_name), "log%03" PRIu16 "%s.ulg%s%s", file_number, replay_suffix,
+			 crypto_suffix, compression_suffix);
 		snprintf(file_name + n, file_name_size - n, "/%s", log_file_name);
 
 		if (notify) {

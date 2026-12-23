@@ -18,3 +18,11 @@ menuconfig LOGGER_STACK_SIZE
 	---help---
 		Stack size of the logger task. Some configurations require more stack
 		than the default.
+
+menuconfig LOGGER_LZ4
+	bool "compress log files with LZ4"
+	default n
+	depends on MODULES_LOGGER && !BOARD_CRYPTO
+	---help---
+		Write full logs as .ulg.lz4 files, which lz4 -d turns into normal .ulg
+		files. Needs about 13 kB more RAM while logging.

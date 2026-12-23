@@ -119,6 +119,10 @@ public:
 		if (_log_writer_file) { _log_writer_file->notify(); }
 	}
 
+#if defined(CONFIG_LOGGER_LZ4)
+	size_t get_file_size(LogType type) const { return _log_writer_file ? _log_writer_file->get_file_size(type) : 0; }
+#endif // CONFIG_LOGGER_LZ4
+
 	size_t get_total_written_file(LogType type) const
 	{
 		if (_log_writer_file) { return _log_writer_file->get_total_written(type); }

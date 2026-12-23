@@ -264,7 +264,8 @@ int cleanup_old_logs(const char *log_root_dir, orb_advert_t &mavlink_log_pub,
 		while ((result = readdir(dp))) {
 			size_t len = strlen(result->d_name);
 
-			if (len > 4 && strcmp(result->d_name + len - 4, ".ulg") == 0) {
+			if ((len > 4 && strcmp(result->d_name + len - 4, ".ulg") == 0)
+			    || (len > 8 && strcmp(result->d_name + len - 8, ".ulg.lz4") == 0)) {
 				if (oldest_ulg[0] == '\0' || strcmp(result->d_name, oldest_ulg) < 0) {
 					strncpy(oldest_ulg, result->d_name, sizeof(oldest_ulg) - 1);
 					oldest_ulg[sizeof(oldest_ulg) - 1] = '\0';
